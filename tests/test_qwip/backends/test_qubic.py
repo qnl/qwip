@@ -355,7 +355,7 @@ class TestQubicCompiler:
         assert [exe.timeline_index for exe in exes] == [0, 2, 4]
         assert [len(exe.sequence.flat) for exe in exes] == [2, 2, 1]
 
-        with pytest.raises(ValueError, match="Accumulation buffer c0_accbuf0"):
+        with pytest.raises(ValueError, match="accumulation buffer c0_accbuf0"):
             compiler.compile(seq, batch_size=5)
 
     def test_compile_envelope_memory_overflow_raises(self, frames):
@@ -366,6 +366,31 @@ class TestQubicCompiler:
         )
         with pytest.raises(ValueError, match="Memory c0_rdrv_env0"):
             compiler.compile(Sequence([readout_timeline()]), cw_threshold=None)
+
+    def test_compile_batches_by_envelope_memory(self, frames):
+        # Each timeline uploads a distinct 1000-sample readout envelope, so
+        # 2500 words hold two timelines' envelopes.
+        compiler = QubicCompiler.from_devices(
+            make_devices(),
+            frames=frames,
+            hw_config={"b0": make_hw_config(env_length=2500)},
+        )
+        seq = Sequence([readout_timeline(width=2e-6 + 100e-9 * i) for i in range(5)])
+
+        exes = compiler.compile(seq, cw_threshold=None)
+
+        assert [len(exe.sequence.flat) for exe in exes] == [2, 2, 1]
+        assert [exe.timeline_index for exe in exes] == [0, 2, 4]
+        for exe in exes:
+            words = {
+                k: len(v) // 4
+                for k, v in exe.assembly.program_binaries.items()
+                if k.endswith("env0")
+            }
+            assert all(w <= 2500 for w in words.values())
+
+        with pytest.raises(ValueError, match="Memory c0_rdrv_env0"):
+            compiler.compile(seq, batch_size=5, cw_threshold=None)
 
     @pytest.mark.parametrize(
         "location,wave,t0,expected",

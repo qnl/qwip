@@ -414,36 +414,30 @@ class QubicCompiler(QWiPCompiler):
         ]
         return min(limits) if limits else None
 
-    def _check_memory(self, asm: Executable, reads_per_shot: int) -> None:
-        """Checks that `asm` fits the hardware memories.
+    def _fullest_memory(
+        self, asm: Executable, reads_per_shot: int
+    ) -> tuple[str, int, int]:
+        """Returns `(name, words, length)` of the hardware memory that `asm`
+        fills to the largest fraction of its length.
 
         Args:
             asm: Assembled executable.
             reads_per_shot: Results stored per shot in each accumulation buffer.
-
-        Raises:
-            ValueError: If a written memory or an accumulation buffer is too
-                small.
         """
-        for key, data in asm.program_binaries.items():
-            board, _, name = key.partition(":")
-            words = len(data) // 4
-            length = self._mem_length(board, name)
-            if words > length:
-                raise ValueError(
-                    f"Memory {name} on board {board!r} holds {length} words; the "
-                    f"program needs {words}."
-                )
-
-        for chan in asm.result_channels.values():
-            words = reads_per_shot * get_result_class(chan.dtype).word_size()
-            length = self._mem_length(chan.board, chan.mem_name)
-            if words > length:
-                raise ValueError(
-                    f"Accumulation buffer {chan.mem_name} on board {chan.board!r} "
-                    f"holds {length} words; {reads_per_shot} results per shot need "
-                    f"{words}. Reduce `batch_size`."
-                )
+        usage = [
+            (f"{name} on board {board!r}", len(data) // 4, self._mem_length(board, name))
+            for key, data in asm.program_binaries.items()
+            for board, _, name in [key.partition(":")]
+        ]
+        usage.extend(
+            (
+                f"accumulation buffer {chan.mem_name} on board {chan.board!r}",
+                reads_per_shot * get_result_class(chan.dtype).word_size(),
+                self._mem_length(chan.board, chan.mem_name),
+            )
+            for chan in asm.result_channels.values()
+        )
+        return max(usage, key=lambda item: item[1] / item[2])
 
     def _register_readout_fproc_channels(self) -> None:
         """Register an FPROC channel for every readout channel on this device.
@@ -1420,7 +1414,9 @@ class QubicCompiler(QWiPCompiler):
         Args:
             seq: The sequence to compile.
             batch_size: Timelines per executable. If `None`, batches are as
-                large as the accumulation buffers allow.
+                large as the board memories allow: the accumulation buffers
+                bound the reads per shot, and the envelope, frequency and
+                command memories bound the assembled program.
             reset_delay: Per-shot period in seconds. If `None` (default), each
                 timeline's slot equals its own `width` — appropriate when each
                 timeline already includes its own active reset, or when the
@@ -1462,38 +1458,51 @@ class QubicCompiler(QWiPCompiler):
 
         num_timelines = len(seq.flat)
         has_hw = self.hw_config is not None
-        max_reads = (
-            self._max_reads_per_shot() if has_hw and batch_size is None else None
-        )
+        fit = has_hw and batch_size is None
+        max_reads = self._max_reads_per_shot() if fit else None
         batch_size = batch_size or num_timelines
 
         exes = []
         flattened_seq = seq.flatten()
 
         tmln_idx = 0
+        size = batch_size
         while tmln_idx < num_timelines:
-            circuit, reads_per_timeline, batch_duration = self.construct_circuit(
-                flattened_seq[tmln_idx : tmln_idx + batch_size],
-                reset_delay,
-                frame_declarations,
-                substitutions,
-                max_reads=max_reads,
-                **kwargs,
-            )
-            batch_seq = flattened_seq[tmln_idx : tmln_idx + len(reads_per_timeline)]
+            while True:
+                circuit, reads_per_timeline, batch_duration = self.construct_circuit(
+                    flattened_seq[tmln_idx : tmln_idx + size],
+                    reset_delay,
+                    frame_declarations,
+                    substitutions,
+                    max_reads=max_reads,
+                    **kwargs,
+                )
+                num_included = len(reads_per_timeline)
 
-            qubic_compiler = _QubicInternalCompiler(
-                circuit, proc_grouping=proc_grouping
-            )
-            qubic_compiler.run_ir_passes(passes)
+                qubic_compiler = _QubicInternalCompiler(
+                    circuit, proc_grouping=proc_grouping
+                )
+                qubic_compiler.run_ir_passes(passes)
+                prog = qubic_compiler.compile()
+                asm = tc.run_assemble_stage(prog, channel_config)
 
-            prog = qubic_compiler.compile()
-            asm = tc.run_assemble_stage(prog, channel_config)
+                if not has_hw:
+                    break
+                name, words, length = self._fullest_memory(asm, sum(reads_per_timeline))
+                if words <= length:
+                    break
+                if not fit or num_included == 1:
+                    raise ValueError(
+                        f"Memory {name} holds {length} words; "
+                        f"{num_included} timeline(s) need {words}."
+                    )
+                # Program size grows at most in proportion to the batch size.
+                size = max(1, min(num_included - 1, num_included * length // words))
+
+            batch_seq = flattened_seq[tmln_idx : tmln_idx + num_included]
             for channel, value in self._state_thresholds(batch_seq).items():
                 board, register = self._threshold_register(channel)
                 asm.write_registers[f"{board}:{register}"] = int(value)
-            if has_hw:
-                self._check_memory(asm, sum(reads_per_timeline))
             exe = QubicExecutable(
                 sequence=batch_seq,
                 timeline_index=tmln_idx,
@@ -1503,7 +1512,7 @@ class QubicCompiler(QWiPCompiler):
                 reads_per_timeline=reads_per_timeline,
             )
             exes.append(exe)
-            tmln_idx += len(reads_per_timeline)
+            tmln_idx += num_included
 
         return exes
 
