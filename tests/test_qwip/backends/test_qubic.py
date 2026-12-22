@@ -236,15 +236,22 @@ class TestQubicCompiler:
         [
             (
                 0,
-                VirtualZWaveform(phase=90, frame="Q0.freq_GE"),
+                VirtualZWaveform(phase=90, frame="Q0.freq_GE", channel="Q0.qdrv"),
                 0,
-                [VirtualZ(qubit="Q0", phase=np.pi / 2, freq="freq_GE")],
+                [
+                    VirtualZ(
+                        qubit="Q0",
+                        phase=np.pi / 2,
+                        freq="freq_GE",
+                        scope={"Q0.qdrv"},
+                    )
+                ],
             ),
             (
                 0,
-                VirtualZWaveform(phase=90, frame=5e9),
+                VirtualZWaveform(phase=90, frame=5e9, channel="Q0.qdrv"),
                 0,
-                [VirtualZ(phase=np.pi / 2, freq=5e9)],
+                [VirtualZ(phase=np.pi / 2, freq=5e9, scope={"Q0.qdrv"})],
             ),
             (
                 50e-9,
@@ -278,12 +285,10 @@ class TestQubicCompiler:
                 [
                     Pulse(
                         freq="Q1.readfreq",
-                        phase=0,
+                        phase=np.pi,
                         amp=0.5,
                         twidth=2e-6,
-                        env=np.array([0] + [np.exp(1j * np.pi)] * 999).astype(
-                            np.complex64
-                        ),
+                        env=np.array([0] + [1] * 999).astype(np.complex128),
                         dest="Q1.rdlo",
                         start_time=100,
                     )
@@ -328,10 +333,10 @@ class TestQubicCompiler:
                 [
                     Pulse(
                         freq=100,
-                        phase=0,
+                        phase=np.pi,
                         amp=0.5,
                         twidth=6e-9,
-                        env=np.array([0, -0.5, -0.5]).astype(np.complex64),
+                        env=np.array([0, 0.5, 0.5]).astype(np.complex128),
                         dest="Q0.rdrv",
                         start_time=0,
                     ),
@@ -346,10 +351,10 @@ class TestQubicCompiler:
                     ),
                     Pulse(
                         freq=100,
-                        phase=0,
+                        phase=np.pi,
                         amp=0.5,
                         twidth=6e-9,
-                        env=np.array([-0.5, -0.5, -0.5]).astype(np.complex64),
+                        env=np.array([0.5, 0.5, 0.5]).astype(np.complex128),
                         dest="Q0.rdrv",
                         start_time=47,
                     ),
@@ -385,7 +390,7 @@ class TestQubicCompiler:
         )
 
         expected = [
-            VirtualZ(qubit="Q0", phase=0, freq="freq_GE"),
+            VirtualZ(qubit="Q0", phase=0, freq="freq_GE", scope={"Q0.qdrv"}),
             Pulse(
                 freq="Q0.freq_GE",
                 phase=0,
@@ -395,8 +400,8 @@ class TestQubicCompiler:
                 dest="Q0.qdrv",
                 start_time=0,
             ),
-            VirtualZ(qubit="Q0", phase=0, freq="freq_GE"),
-            VirtualZ(qubit="Q0", phase=0, freq="freq_GE"),
+            VirtualZ(qubit="Q0", phase=0, freq="freq_GE", scope={"Q0.qdrv"}),
+            VirtualZ(qubit="Q0", phase=0, freq="freq_GE", scope={"Q0.qdrv"}),
             Pulse(
                 freq="Q0.freq_GE",
                 phase=0,
@@ -406,7 +411,7 @@ class TestQubicCompiler:
                 dest="Q0.qdrv",
                 start_time=15,
             ),
-            VirtualZ(qubit="Q0", phase=0, freq="freq_GE"),
+            VirtualZ(qubit="Q0", phase=0, freq="freq_GE", scope={"Q0.qdrv"}),
             Pulse(
                 freq="Q0.readfreq",
                 phase=0,
@@ -950,23 +955,24 @@ class TestQubicCompiler:
 
         seq = Sequence([nopi, pi])
 
-        exe = compiler.compile(seq, cw_threshold=None)
+        (exe,) = compiler.compile(seq, cw_threshold=None)
 
         ops = exe.program.program[("Q0.qdrv", "Q0.rdrv", "Q0.rdlo")]
 
         assert ops[0] == dict(op="phase_reset")
+        assert ops[-2]["op"] == "idle"
         assert ops[-1] == dict(op="done_stb")
 
-        start_times = [op["start_time"] for op in ops[1:-1]]
-        assert start_times == [250_005, 250_255, 500_005, 500_020, 500_035, 500_285]
+        start_times = [op["start_time"] for op in ops[1:-2]]
+        assert start_times == [5, 255, 1255, 1270, 1285, 1535]
 
-        dtypes = {op["env"].dtype for op in ops[1:-1]}
-        shapes = [len(op["env"]) for op in ops[1:-1]]
+        dtypes = {op["env"].dtype for op in ops[1:-2]}
+        shapes = [len(op["env"]) for op in ops[1:-2]]
 
         assert shapes == [1000, 1000, 240, 240, 1000, 1000]
-        assert dtypes == {np.dtype(np.complex64)}
+        assert dtypes == {np.dtype(np.complex128)}
 
-        dest = [op["dest"] for op in ops[1:-1]]
+        dest = [op["dest"] for op in ops[1:-2]]
         assert dest == [
             "Q0.rdrv",
             "Q0.rdlo",
