@@ -431,6 +431,27 @@ class TestQubicCompiler:
         assert instructions == expected
         assert reads == Counter({"Q0.rdlo": 1})
 
+    def test_virtual_z_during_other_readout(self, compiler, gates):
+        """Virtual-Z gates apply to later pulses even if they coincide with a pulse
+        on another channel that is split into several segments."""
+        x90 = Timeline.fromtuples(
+            [
+                (0, VirtualZWaveform(frame="Q0.freq_GE", channel="Q0.qdrv", phase=10)),
+                (0, gates["Q0_X90"].operations[1]),
+            ],
+            width=30e-9,
+        )
+        tmln = Timeline.from_layers([x90, 500e-9, x90])
+        tmln.add(gates["Q1_RO"])
+        instructions, _ = compiler.compile_timeline(tmln, waveform_cache={})
+
+        order = [
+            type(ins)
+            for ins in instructions
+            if isinstance(ins, VirtualZ) or ins.dest == "Q0.qdrv"
+        ]
+        assert order == [VirtualZ, Pulse, VirtualZ, Pulse]
+
     def test_reset_operation_lowering(self, compiler, gates):
         """A `ResetOperation` lowers to one BranchFproc per round, each conditioned
         on the rdlo channel's `func_id`, with the X pulse in the `true` arm."""

@@ -1,4 +1,5 @@
 import itertools as it
+from bisect import bisect_right
 from collections import Counter, defaultdict
 from typing import TYPE_CHECKING, Any
 
@@ -691,34 +692,15 @@ class QubicCompiler(QWiPCompiler):
                 **kwargs,
             )
 
-            # Maintain start_time ordering when adding instructions.
+            # Maintain start_time ordering when adding instructions. Instructions
+            # without a start_time are placed at the time of the preceding one.
+            clk = self.fpga_config.fpga_clk_period
+            start_time = t0 + int(np.round(_to_python_number(loc) / clk))
             for ins in new_instructions:
-                N = len(instructions)
-
-                if not hasattr(ins, "start_time"):
-                    if start_times:
-                        st = start_times[-1] + getattr(instructions[-1], "twidth", 0)
-                    else:
-                        st = 0
-
-                    instructions.append(ins)
-                    start_times.append(st)
-                    continue
-
-                for i in range(N):
-                    # old_ins = instructions[N - i - 1]
-                    prev_start = start_times[N - i - 1]
-
-                    if prev_start > ins.start_time:
-                        continue
-
-                    instructions.insert(N - i, ins)
-                    start_times.insert(N - i, ins.start_time)
-
-                    break
-                else:
-                    instructions.insert(0, ins)
-                    start_times.insert(0, ins.start_time)
+                start_time = getattr(ins, "start_time", start_time)
+                idx = bisect_right(start_times, start_time)
+                instructions.insert(idx, ins)
+                start_times.insert(idx, start_time)
 
         if zero_dc:
             t_end = _to_python_number(tmln.width)
