@@ -1127,6 +1127,17 @@ class TestQubicBackendHardwareSnapshot:
             hw_config
         )
 
+    def test_set_backend_applies_hw_config(self, qpu):
+        with pytest.raises(ValueError, match="No hardware configuration"):
+            qpu.compiler.compile(Sequence([readout_timeline()]))
+
+        qpu.set_backend(QubicBackend(runner=FakeRunner(make_hw_config())))
+
+        assert len(qpu.compiler.compile(Sequence([readout_timeline()]))) == 1
+        assert qpu.config["compilation/hardware/config"] == hw_config_snapshot(
+            make_hw_config()
+        )
+
     def test_update_parameters_creates_missing_folder(self, qpu):
         # A database created before the `hardware` folder existed.
         qpu.db.session.delete(qpu.config["compilation/hardware"].folder)

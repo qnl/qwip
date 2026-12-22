@@ -61,6 +61,9 @@ class QuantumBackend(metaclass=ABCMeta):
     @abstractmethod
     def update_parameters(self, qpu: "QPU", **kwargs): ...
 
+    def attach(self, qpu: "QPU") -> None:
+        """Called when the backend is set on `qpu`, before any compilation."""
+
     @property
     def exe_formats(self) -> set[type[QuantumExecutable]]:
         return set()

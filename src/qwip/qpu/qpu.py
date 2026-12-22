@@ -106,8 +106,13 @@ class QPU:
     def pulses(self) -> PulsesFolder:
         return self.db.pulses
 
+    def __attrs_post_init__(self):
+        if self.backend is not None:
+            self.backend.attach(self)
+
     def set_backend(self, backend: QuantumBackend):
         self.backend = backend
+        backend.attach(self)
 
     @classmethod
     def load(cls, db, readout_config: str = "default"):

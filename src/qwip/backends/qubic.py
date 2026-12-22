@@ -1698,21 +1698,35 @@ class QubicBackend(QuantumBackend):
 
         return iq_results
 
+    def attach(self, qpu: "QPU") -> None:
+        """Applies the runner's hardware configuration to the QPU's compiler,
+        so that it can compile before the first acquisition."""
+        self.update_hw_config(qpu)
+
+    def update_hw_config(self, qpu: "QPU") -> None:
+        """Applies the hardware configuration reported by the runner to a
+        `QubicCompiler` and stores its snapshot in the QPU's ConfigDB.
+
+        Does nothing if the compiler is not a `QubicCompiler` or already holds
+        the reported configuration.
+        """
+        if not isinstance(qpu.compiler, QubicCompiler):
+            return
+        hw_config = self.runner.get_hw_config()
+        if qpu.compiler.hw_config != hw_config:
+            qpu.compiler.apply_hw_config(hw_config)
+            self._store_hw_config(qpu, hw_config)
+
     def update_parameters(self, qpu: "QPU", **kwargs):
         """Updates parameters from the QPU.
 
-        Applies the hardware configuration reported by the runner to a
-        `QubicCompiler`, stores its snapshot in the QPU's ConfigDB, and
+        Applies the hardware configuration (see `update_hw_config`) and
         updates the mapping from readout indices to readout channels.
 
         Args:
             qpu: A QPU instance.
         """
-        if isinstance(qpu.compiler, QubicCompiler):
-            hw_config = self.runner.get_hw_config()
-            if qpu.compiler.hw_config != hw_config:
-                qpu.compiler.apply_hw_config(hw_config)
-                self._store_hw_config(qpu, hw_config)
+        self.update_hw_config(qpu)
 
         ro_config = qpu.db.config.readout[qpu.pipeline.name]
         for reg_name, reg_info in ro_config.registers.items():
