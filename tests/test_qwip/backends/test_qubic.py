@@ -15,7 +15,6 @@ try:
         QubicExecutable,
         _get_board_and_core,
         _get_memory_name,
-        _TimedBranch,
         find_constant_segments,
     )
 except ImportError:
@@ -237,15 +236,22 @@ class TestQubicCompiler:
         [
             (
                 0,
-                VirtualZWaveform(phase=90, frame="Q0.freq_GE"),
+                VirtualZWaveform(phase=90, frame="Q0.freq_GE", channel="Q0.qdrv"),
                 0,
-                [VirtualZ(qubit="Q0", phase=np.pi / 2, freq="freq_GE")],
+                [
+                    VirtualZ(
+                        qubit="Q0",
+                        phase=np.pi / 2,
+                        freq="freq_GE",
+                        scope={"Q0.qdrv"},
+                    )
+                ],
             ),
             (
                 0,
-                VirtualZWaveform(phase=90, frame=5e9),
+                VirtualZWaveform(phase=90, frame=5e9, channel="Q0.qdrv"),
                 0,
-                [VirtualZ(phase=np.pi / 2, freq=5e9)],
+                [VirtualZ(phase=np.pi / 2, freq=5e9, scope={"Q0.qdrv"})],
             ),
             (
                 50e-9,
@@ -279,12 +285,10 @@ class TestQubicCompiler:
                 [
                     Pulse(
                         freq="Q1.readfreq",
-                        phase=0,
+                        phase=np.pi,
                         amp=0.5,
                         twidth=2e-6,
-                        env=np.array([0] + [np.exp(1j * np.pi)] * 999).astype(
-                            np.complex64
-                        ),
+                        env=np.array([0] + [1] * 999).astype(np.complex128),
                         dest="Q1.rdlo",
                         start_time=100,
                     )
@@ -329,10 +333,10 @@ class TestQubicCompiler:
                 [
                     Pulse(
                         freq=100,
-                        phase=0,
+                        phase=np.pi,
                         amp=0.5,
                         twidth=6e-9,
-                        env=np.array([0, -0.5, -0.5]).astype(np.complex64),
+                        env=np.array([0, 0.5, 0.5]).astype(np.complex128),
                         dest="Q0.rdrv",
                         start_time=0,
                     ),
@@ -347,10 +351,10 @@ class TestQubicCompiler:
                     ),
                     Pulse(
                         freq=100,
-                        phase=0,
+                        phase=np.pi,
                         amp=0.5,
                         twidth=6e-9,
-                        env=np.array([-0.5, -0.5, -0.5]).astype(np.complex64),
+                        env=np.array([0.5, 0.5, 0.5]).astype(np.complex128),
                         dest="Q0.rdrv",
                         start_time=47,
                     ),
@@ -386,7 +390,7 @@ class TestQubicCompiler:
         )
 
         expected = [
-            VirtualZ(qubit="Q0", phase=0, freq="freq_GE"),
+            VirtualZ(qubit="Q0", phase=0, freq="freq_GE", scope={"Q0.qdrv"}),
             Pulse(
                 freq="Q0.freq_GE",
                 phase=0,
@@ -396,8 +400,8 @@ class TestQubicCompiler:
                 dest="Q0.qdrv",
                 start_time=0,
             ),
-            VirtualZ(qubit="Q0", phase=0, freq="freq_GE"),
-            VirtualZ(qubit="Q0", phase=0, freq="freq_GE"),
+            VirtualZ(qubit="Q0", phase=0, freq="freq_GE", scope={"Q0.qdrv"}),
+            VirtualZ(qubit="Q0", phase=0, freq="freq_GE", scope={"Q0.qdrv"}),
             Pulse(
                 freq="Q0.freq_GE",
                 phase=0,
@@ -407,7 +411,7 @@ class TestQubicCompiler:
                 dest="Q0.qdrv",
                 start_time=15,
             ),
-            VirtualZ(qubit="Q0", phase=0, freq="freq_GE"),
+            VirtualZ(qubit="Q0", phase=0, freq="freq_GE", scope={"Q0.qdrv"}),
             Pulse(
                 freq="Q0.readfreq",
                 phase=0,
@@ -430,6 +434,27 @@ class TestQubicCompiler:
 
         assert instructions == expected
         assert reads == Counter({"Q0.rdlo": 1})
+
+    def test_virtual_z_during_other_readout(self, compiler, gates):
+        """Virtual-Z gates apply to later pulses even if they coincide with a pulse
+        on another channel that is split into several segments."""
+        x90 = Timeline.fromtuples(
+            [
+                (0, VirtualZWaveform(frame="Q0.freq_GE", channel="Q0.qdrv", phase=10)),
+                (0, gates["Q0_X90"].operations[1]),
+            ],
+            width=30e-9,
+        )
+        tmln = Timeline.from_layers([x90, 500e-9, x90])
+        tmln.add(gates["Q1_RO"])
+        instructions, _ = compiler.compile_timeline(tmln, waveform_cache={})
+
+        order = [
+            type(ins)
+            for ins in instructions
+            if isinstance(ins, VirtualZ) or ins.dest == "Q0.qdrv"
+        ]
+        assert order == [VirtualZ, Pulse, VirtualZ, Pulse]
 
     def test_reset_operation_lowering(self, compiler, gates):
         """A `ResetOperation` lowers to one BranchFproc per round, each conditioned
@@ -457,7 +482,7 @@ class TestQubicCompiler:
         )
 
         branches = [
-            ins.branch for ins in instructions if isinstance(ins, _TimedBranch)
+            ins for ins in instructions if isinstance(ins, BranchFproc)
         ]
         assert len(branches) == 2, "expected one BranchFproc per reset round"
 
@@ -519,7 +544,7 @@ class TestQubicCompiler:
         )
 
         branches = [
-            ins.branch for ins in instructions if isinstance(ins, _TimedBranch)
+            ins for ins in instructions if isinstance(ins, BranchFproc)
         ]
         rdlo_pulses = [
             ins
@@ -625,7 +650,12 @@ class TestQubicCompiler:
         )
         qc = _QubicInternalCompiler(circuit, proc_grouping=proc_grouping)
         qc.run_ir_passes(passes)
-        end = max(b.get("end_time", 0) for b in qc.ir_prog.blocks.values())
+        end = max(
+            ins.end_time
+            for block in qc.ir_prog.blocks.values()
+            for ins in block["instructions"]
+            if isinstance(ins, Idle)
+        )
         return nominal, end * compiler.fpga_config.fpga_clk_period, qc.ir_prog
 
     @staticmethod
@@ -643,11 +673,9 @@ class TestQubicCompiler:
     def test_active_reset_schedules_to_nominal_length(
         self, compiler, gates, n_timelines
     ):
-        """distproc re-bases every basic block by its predecessor's end. With
-        absolute timestamps that made actively reset programs grow roughly
-        quadratically with the number of branches; `_rebase_blocks` must make the
-        scheduled length equal the nominal length (plus distproc's 5-clock start
-        offset) regardless of how many timelines share a batch."""
+        """The scheduled length equals the nominal length (plus distproc's
+        5-clock start offset and the 300 clocks it appends) regardless of how many
+        timelines share a batch."""
         db = self._reset_db(gates)
 
         def proto():
@@ -659,7 +687,7 @@ class TestQubicCompiler:
         nominal, scheduled, ir_prog = self._run_distproc_passes(compiler, seq)
 
         clk = compiler.fpga_config.fpga_clk_period
-        assert abs(scheduled - nominal) <= 8 * clk
+        assert abs(scheduled - nominal - 300 * clk) <= 8 * clk
 
         # The first conditional X pulse sits exactly `fproc_delay` after the
         # first measurement: 5 (start) + 1250 (2.5 us readout) + 200 (400 ns).
@@ -674,18 +702,18 @@ class TestQubicCompiler:
     @staticmethod
     def _nominal_pulses(compiler, seq):
         """(dest, start clock, twidth) of every pulse, at the absolute times
-        `construct_circuit` lays out before `_rebase_blocks` runs."""
+        `construct_circuit` lays out before `_to_relative_times` runs."""
         import unittest.mock as mock
 
         def walk(instrs):
             for ins in instrs:
                 if isinstance(ins, Pulse):
                     yield (ins.dest, ins.start_time, ins.twidth)
-                elif isinstance(ins, _TimedBranch):
-                    yield from walk(ins.branch.true)
-                    yield from walk(ins.branch.false)
+                elif isinstance(ins, BranchFproc):
+                    yield from walk(ins.true)
+                    yield from walk(ins.false)
 
-        with mock.patch.object(QubicCompiler, "_rebase_blocks", lambda self, c: c):
+        with mock.patch.object(QubicCompiler, "_to_relative_times", lambda self, c: c):
             circuit, _, _ = compiler.construct_circuit(
                 seq.flatten(), None, [], {}, cw_threshold=None
             )
@@ -781,7 +809,7 @@ class TestQubicCompiler:
         instructions, _ = compiler.compile_timeline(
             tmln, waveform_cache={}, cw_threshold=None
         )
-        (branch,) = [ins.branch for ins in instructions if isinstance(ins, _TimedBranch)]
+        (branch,) = [ins for ins in instructions if isinstance(ins, BranchFproc)]
         assert not any(isinstance(ins, VirtualZ) for ins in branch.true)
         pulses = [ins for ins in branch.true if isinstance(ins, Pulse)]
         assert len(pulses) == 2
@@ -891,13 +919,11 @@ class TestQubicCompiler:
         tmln = Timeline.from_layers(
             [active_reset(db, "Q0", n_resets=1, fproc_delay=100e-9), gates["Q0_RO"]]
         )
-        with pytest.raises(ValueError, match="before its basic block can begin"):
-            compiler.construct_circuit(
-                Sequence([tmln]).flatten(), None, [], {}, cw_threshold=None
-            )
+        with pytest.raises(ValueError, match="too early"):
+            compiler.compile(Sequence([tmln]), cw_threshold=None)
 
-    def test_pulse_overlapping_branch_raises(self, compiler, gates):
-        """distproc cannot schedule a pulse that spans a branch."""
+    def test_pulse_overlapping_branch_on_other_core(self, compiler, gates):
+        """Pulses on other cores are not affected by a branch."""
         db = self._reset_db(gates)
         tmln = Timeline.from_layers(
             [active_reset(db, "Q0", n_resets=1), gates["Q0_RO"]]
@@ -913,10 +939,10 @@ class TestQubicCompiler:
             ),
             1e-6,
         )
-        with pytest.raises(ValueError, match="branch"):
-            compiler.construct_circuit(
-                Sequence([tmln]).flatten(), None, [], {}, cw_threshold=None
-            )
+        seq = Sequence([tmln])
+        nominal = self._nominal_pulses(compiler, seq)
+        _, _, ir_prog = self._run_distproc_passes(compiler, seq)
+        assert self._scheduled_pulses(ir_prog) == nominal
 
     def test_compile(self, compiler, gates):
         pi = Timeline()
@@ -929,23 +955,24 @@ class TestQubicCompiler:
 
         seq = Sequence([nopi, pi])
 
-        exe = compiler.compile(seq, cw_threshold=None)
+        (exe,) = compiler.compile(seq, cw_threshold=None)
 
         ops = exe.program.program[("Q0.qdrv", "Q0.rdrv", "Q0.rdlo")]
 
         assert ops[0] == dict(op="phase_reset")
+        assert ops[-2]["op"] == "idle"
         assert ops[-1] == dict(op="done_stb")
 
-        start_times = [op["start_time"] for op in ops[1:-1]]
-        assert start_times == [250_005, 250_255, 500_005, 500_020, 500_035, 500_285]
+        start_times = [op["start_time"] for op in ops[1:-2]]
+        assert start_times == [5, 255, 1255, 1270, 1285, 1535]
 
-        dtypes = {op["env"].dtype for op in ops[1:-1]}
-        shapes = [len(op["env"]) for op in ops[1:-1]]
+        dtypes = {op["env"].dtype for op in ops[1:-2]}
+        shapes = [len(op["env"]) for op in ops[1:-2]]
 
         assert shapes == [1000, 1000, 240, 240, 1000, 1000]
-        assert dtypes == {np.dtype(np.complex64)}
+        assert dtypes == {np.dtype(np.complex128)}
 
-        dest = [op["dest"] for op in ops[1:-1]]
+        dest = [op["dest"] for op in ops[1:-2]]
         assert dest == [
             "Q0.rdrv",
             "Q0.rdlo",

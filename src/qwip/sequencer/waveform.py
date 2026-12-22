@@ -58,6 +58,11 @@ class Operation:
         return ""
 
     @property
+    def channels(self) -> set[str]:
+        """The names of all channels used by the operation."""
+        return {self.channel} if self.channel else set()
+
+    @property
     def resolved(self) -> bool:
         """True if an Operation contains no variables.
 
@@ -289,6 +294,78 @@ class ResetOperation(TimedOperation):
     # register with every program containing this reset. None leaves the
     # register untouched.
     threshold: int | None = field(default=None, metadata=dict(allow_override=False))
+
+
+def _structure_timeline(value) -> "Timeline":
+    """Structures a timeline from its serialized form. Timelines are returned as is."""
+    from qwip.sequencer.timeline import Timeline
+
+    if isinstance(value, Timeline):
+        return value
+
+    return qwip.converter.structure(value, Timeline)
+
+
+@register_operation
+@qfrozen
+class RepeatOperation(Operation):
+    """Plays a timeline `n` times back to back.
+
+    Equivalent to adding `body` to the parent timeline `n` times. The Qubic
+    backend compiles it to a hardware loop if possible, so that the program size
+    does not depend on `n`.
+
+    Attributes:
+        body: The timeline to repeat. Its `width` is the repetition period and
+            must be set.
+        n: The number of repetitions, a nonnegative integer or an expression.
+        width: The total duration, `n * body.width`.
+    """
+
+    body: "qwip.sequencer.timeline.Timeline" = field(
+        eq=id, converter=_structure_timeline, metadata=dict(allow_override=False)
+    )
+    n: NumberOrExpression = field(metadata=dict(allow_override=False))
+    width: NumberOrExpression = field(init=False)
+
+    @n.validator
+    def _validate_n(self, attribute, value):
+        if isinstance(value, Real) and (value < 0 or value != int(value)):
+            raise ValueError(f"n must be a nonnegative integer, got {value}.")
+
+    @width.default
+    def _default_width(self):
+        if self.body.width is None:
+            raise ValueError("The body of a RepeatOperation needs a width.")
+        return _to_python_number(self.n * self.body.width)
+
+    @property
+    def channels(self) -> set[str]:
+        return set(self.body.channels)
+
+    def resolve(self, **variable_map) -> Self:
+        variable_map = {k: v for k, v in variable_map.items() if k in self.variables()}
+
+        if not variable_map:
+            return self
+
+        body = self.body.copy().substitute(**variable_map)
+        if body.constraints:
+            body.substitute(**body.solve_constraints())
+
+        n = self.n
+        if isinstance(n, sym.Expr):
+            n = _to_python_number(_variable_substitution(n, variable_map))
+
+        return attrs.evolve(self, body=body, n=n)
+
+    def assign_channels(self, **channels: str) -> Self:
+        """Returns a copy with the channels of the body renamed.
+
+        Args:
+            **channels: A mapping of old channel names to new channel names.
+        """
+        return attrs.evolve(self, body=self.body.copy().assign_channels(**channels))
 
 
 @qfrozen
@@ -1151,6 +1228,7 @@ __all__ = [
     "BasicWaveform",
     "BranchOperation",
     "ResetOperation",
+    "RepeatOperation",
     "ConvolvedWaveform",
     "InfiniteWaveform",
     "Marker",

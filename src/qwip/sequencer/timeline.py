@@ -22,6 +22,7 @@ from qwip.sequencer.waveform import (
     Marker,
     ModulatedWaveform,
     Operation,
+    RepeatOperation,
     Waveform,
 )
 from qwip.utils import deprecated
@@ -48,11 +49,7 @@ class Timeline:
 
     def __attrs_post_init__(self):
         # Update channels from waveforms
-        self.channels.update(
-            op.channel
-            for op in self.operations
-            if hasattr(op, "channel") and op.channel
-        )
+        self.channels.update(*(op.channels for op in self.operations))
 
     @property
     def locations(self) -> list[Location]:
@@ -215,7 +212,7 @@ class Timeline:
         for wave in waveforms:
             self._add_location_waveform_pair(location, wave)
 
-        self.channels.update(wave.channel for wave in waveforms if wave.channel)
+        self.channels.update(*(wave.channels for wave in waveforms))
 
         return self
 
@@ -641,6 +638,44 @@ class Timeline:
 
         return locations
 
+    def expand_repeats(self) -> Self:
+        """Replaces every `RepeatOperation` by copies of its body.
+
+        Returns:
+            A new timeline, or the timeline itself if it contains no repeats.
+
+        Raises:
+            ValueError: If the number of repetitions is a variable.
+        """
+        if not any(isinstance(op, RepeatOperation) for op in self.operations):
+            return self
+
+        lw_pairs = []
+        for loc, op in self:
+            if not isinstance(op, RepeatOperation):
+                lw_pairs.append((loc, op))
+                continue
+
+            if not isinstance(op.n, Real):
+                raise ValueError(f"The number of repetitions {op.n} is not resolved.")
+
+            body = op.body.expand_repeats()
+            starts = [loc + k * body.width for k in range(int(op.n))] + [loc + op.width]
+            for start, end in zip(starts, starts[1:]):
+                # Operations at the end of the body are placed exactly at the
+                # start of the next copy, so that sorting keeps their order.
+                lw_pairs.extend(
+                    (end if body_loc == body.width else start + body_loc, body_op)
+                    for body_loc, body_op in body
+                )
+
+        return type(self)(
+            lw_pairs=lw_pairs,
+            width=self.width,
+            constraints=set(self.constraints),
+            channels=set(self.channels),
+        )
+
     def translate(
         self,
         dt: LocationLike,
@@ -701,7 +736,9 @@ class Timeline:
             return self
 
         for idx, (loc, op) in enumerate(self):
-            if op.channel in channels:
+            if isinstance(op, RepeatOperation):
+                self.lw_pairs[idx] = (loc, op.assign_channels(**channels))
+            elif op.channel in channels:
                 self.lw_pairs[idx] = (loc, op.assign_channel(channels[op.channel]))
 
         new_channels = [channels.get(ch, ch) for ch in self.channels]
@@ -1053,7 +1090,8 @@ class TimelinePlotter:
         pulse_vars: dict = {},
         display_dc: bool = False,
     ) -> Figure:
-        locations = tmln.resolve(**constraints)
+        tmln.resolve(**constraints)
+        locations = tmln.expand_repeats().lw_pairs
         channel_map = Timeline.locations_to_channel_map(locations, *tmln.channels, None)
 
         channels = self.group_channels(channels, channel_map, display_dc)
