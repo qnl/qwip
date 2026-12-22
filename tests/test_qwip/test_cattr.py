@@ -218,18 +218,21 @@ class TestNumpy:
         assert struct is arr
 
     @pytest.mark.parametrize(
-        ("shape", "dtype1", "dtype2", "copy"),
+        ("shape", "dtype1", "dtype2"),
         [
-            ((3, 3), np.int8, np.int16, True),
-            ((4, 4), np.int8, np.int16, False),
-            ((3, 3, 3), np.float64, np.int8, False),
+            ((3, 3), np.int8, np.int16),
+            ((4, 4), np.int8, np.int16),
+            ((3, 3, 3), np.float64, np.int8),
+            ((2,), np.int64, np.float64),
         ],
     )
-    def test_change_dtype(self, shape, dtype1, dtype2, copy):
-        arr = np.empty(shape, dtype=dtype1)
+    def test_change_dtype(self, shape, dtype1, dtype2):
+        arr = np.arange(np.prod(shape), dtype=dtype1).reshape(shape)
         struct = qwip.converter.structure(arr, NDArray[dtype2])
 
-        assert (struct is arr) == (not copy)
+        assert struct.dtype == dtype2
+        assert arr.dtype == dtype1
+        np.testing.assert_array_equal(struct, arr)
 
     SIZES = [(10,), (1,), (1, 2, 3, 4, 5), (5, 4, 3)]
 

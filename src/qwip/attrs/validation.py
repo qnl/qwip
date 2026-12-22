@@ -10,8 +10,6 @@ from typing import (
     TypeVar,
     Union,
     _SpecialForm,
-    get_args,
-    get_origin,
 )
 
 import attrs
@@ -29,7 +27,7 @@ from attrs.validators import (
 from loguru import logger
 from numpy.typing import NDArray
 
-from qwip.typing import replace_self_type, typedispatch
+from qwip.typing import get_args, get_origin, replace_self_type, typedispatch
 
 ScalarType = get_args(get_args(NDArray)[1])[0]
 
