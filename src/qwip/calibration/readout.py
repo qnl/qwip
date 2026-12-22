@@ -22,8 +22,8 @@ from qwip.flatdict import FlatDict
 class ReadoutCalibration(Calibration):
     @qdefine
     class Result(Calibration.Result):
-        means: NDArray[np.float_]
-        covariances: NDArray[np.float_]
+        means: NDArray[np.float64]
+        covariances: NDArray[np.float64]
         separations: FlatDict[str, float] = field(factory=FlatDict)
 
         def gmm_model(self):
@@ -88,7 +88,7 @@ class ReadoutCalibration(Calibration):
         separations = {}
         for pair in np.array(np.triu_indices(N, 1)).T:
             separation = np.sqrt(np.sum(np.diff(means[pair], axis=1) ** 2))
-            std = np.product(covariances[pair]) ** 0.25
+            std = np.prod(covariances[pair]) ** 0.25
             separations["{0}-{1}".format(*pair)] = separation / std
 
         return separations

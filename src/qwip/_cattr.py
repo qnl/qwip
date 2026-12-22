@@ -4,7 +4,7 @@ from collections.abc import Mapping
 from numbers import Number
 from pathlib import Path
 from pydoc import locate
-from typing import Any, ForwardRef, GenericAlias, TypeVar, get_args, get_origin
+from typing import Any, ForwardRef, GenericAlias, TypeVar
 
 import attrs
 import cattr
@@ -14,6 +14,8 @@ from cattr import Converter
 from cattr.gen import make_dict_structure_fn, make_dict_unstructure_fn
 from loguru import logger
 from numpy.typing import NDArray
+
+from qwip.typing import get_args, get_origin
 
 converter = Converter(
     prefer_attrib_converters=True,
@@ -150,12 +152,7 @@ def make_ndarray_structure_fn(cls):
         if isinstance(obj, np.ndarray):
             if dtype is None or obj.dtype == dtype:
                 return obj
-            else:
-                try:
-                    obj.dtype = dtype
-                    return obj
-                except ValueError:
-                    pass  # Copy array if changing dtype in place fails
+            return obj.astype(dtype)
         return np.array(obj, dtype=dtype)
 
     return ndarray_structure_fn

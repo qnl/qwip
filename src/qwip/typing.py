@@ -1,14 +1,47 @@
+import typing
 from collections.abc import Callable, Iterable, Mapping
 from functools import singledispatch, update_wrapper
 from inspect import isclass
 from types import UnionType
-from typing import Annotated, ForwardRef, Self, Union, get_args, get_origin
+from typing import Annotated, Any, ForwardRef, Self, TypeAliasType, Union
 
 import numpy as np
 from loguru import logger
 from numpy.typing import NDArray as _NDArray
 
-NDArray = Annotated[_NDArray, ""]
+
+def expand_type_alias(tp: Any) -> Any:
+    """Replaces a `type` statement alias with the type it refers to.
+
+    Args:
+        tp: A type, which may be an alias or a parametrized alias.
+
+    Returns:
+        The aliased type with any type arguments substituted, or `tp` if it is
+        not an alias.
+    """
+    while True:
+        if isinstance(tp, TypeAliasType):
+            tp = tp.__value__
+        elif isinstance(orig := typing.get_origin(tp), TypeAliasType):
+            tp = orig.__value__[typing.get_args(tp)]
+        else:
+            return tp
+
+
+def get_origin(tp: Any) -> Any:
+    """Equivalent to `typing.get_origin`, but expands type aliases first."""
+    return typing.get_origin(expand_type_alias(tp))
+
+
+def get_args(tp: Any) -> tuple[Any, ...]:
+    """Equivalent to `typing.get_args`, but expands type aliases first."""
+    return typing.get_args(expand_type_alias(tp))
+
+
+# numpy.typing.NDArray is a type alias in numpy >= 2.5, and Annotated can only
+# be parametrized if the alias is expanded.
+NDArray = Annotated[expand_type_alias(_NDArray), ""]
 
 
 def issubtype(tp, cls):
