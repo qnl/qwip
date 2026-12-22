@@ -106,8 +106,13 @@ class QPU:
     def pulses(self) -> PulsesFolder:
         return self.db.pulses
 
+    def __attrs_post_init__(self):
+        if self.backend is not None:
+            self.backend.attach(self)
+
     def set_backend(self, backend: QuantumBackend):
         self.backend = backend
+        backend.attach(self)
 
     @classmethod
     def load(cls, db, readout_config: str = "default"):
@@ -159,7 +164,14 @@ class QPU:
         except KeyError:
             raise KeyError(f"'{compiler_cls}' is not a registered compiler.")
 
-        compiler = compiler_cls.from_devices(devices, frames=frames)
+        kwargs = {}
+        hardware = compilation.get("hardware")
+        if hardware is not None and "hw_config" in attrs.fields_dict(compiler_cls):
+            snapshot = hardware.get("config")
+            if snapshot is not None:
+                kwargs["hw_config"] = snapshot
+
+        compiler = compiler_cls.from_devices(devices, frames=frames, **kwargs)
 
         return compiler
 
