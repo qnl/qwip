@@ -87,7 +87,7 @@ class ReadoutCalibration(Calibration):
     def get_separation(self, means, covariances, N=2):
         separations = {}
         for pair in np.array(np.triu_indices(N, 1)).T:
-            separation = np.sqrt(np.sum(np.diff(means[pair], axis=1) ** 2))
+            separation = np.sqrt(np.sum(np.diff(means[pair], axis=0) ** 2))
             std = np.prod(covariances[pair]) ** 0.25
             separations["{0}-{1}".format(*pair)] = separation / std
 
