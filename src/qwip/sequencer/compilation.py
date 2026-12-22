@@ -585,6 +585,12 @@ class QWiPCompiler:
         """
         tmln.resolve(inplace=True, **substitutions)
 
+        # The instruction cache uses the id of the original timeline.
+        cache_id = id(tmln)
+        if (expanded := tmln.expand_repeats()) is not tmln:
+            tmln = expanded
+            tmln.resolve(inplace=True)
+
         # Compile phases
         phase_tracker = self.compile_phases(tmln)
         t_end = _to_python_number(tmln.width)
@@ -612,8 +618,8 @@ class QWiPCompiler:
 
             channels = (ch for ch in device.channels if ch.name in tmln.channels)
 
-            if (id(tmln), device.name) in instruction_cache:
-                instructions = instruction_cache[id(tmln), device.name]
+            if (cache_id, device.name) in instruction_cache:
+                instructions = instruction_cache[cache_id, device.name]
             else:
                 wmem = WaveformMemory.from_channels(
                     num_timepoints, sample_rate, channels, dtype=device.dtype
@@ -626,7 +632,7 @@ class QWiPCompiler:
                     phase_tracker,
                     instruction_cache,
                 )
-                instruction_cache[id(tmln), device.name] = instructions
+                instruction_cache[cache_id, device.name] = instructions
 
             program.instructions.extend(instructions)
             exe.num_reads[-1] += sum(

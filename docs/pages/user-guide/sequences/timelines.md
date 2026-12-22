@@ -35,6 +35,20 @@ The `Timeline.from_layers` constructor, also allows us to add multiple waveforms
     --8<-- "timelines.py:layers-setup"
     ```
 
+## Repeating a Timeline
+
+A `RepeatOperation` plays a timeline `n` times back to back. The width of the timeline is the repetition period, and both the timeline and `n` can contain variables.
+
+```python title="timelines.py - Repeats" linenums="1"
+--8<-- "timelines.py:repeat"
+```
+
+On Qubic, repeats are compiled to hardware loops, so the program size does not depend on `n`. A repeat is compiled to `n` copies of the timeline instead if
+
+- the time between the last pulse of a repetition and the first pulse of the next one is too short for the loop instructions,
+- another operation is played on the same processor core during the repeat, or
+- the period is not a whole number of clock cycles (2 ns), and rounding it would shift a repetition by more than half a clock cycle.
+
 ## Modifying a Timeline
 
 Given an existing timeline, we can also add waveforms or timelines to it. This allows us to build up more complex timelines from simple ones.

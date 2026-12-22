@@ -15,7 +15,6 @@ try:
         QubicExecutable,
         _get_board_and_core,
         _get_memory_name,
-        _TimedBranch,
         find_constant_segments,
     )
 except ImportError:
@@ -478,7 +477,7 @@ class TestQubicCompiler:
         )
 
         branches = [
-            ins.branch for ins in instructions if isinstance(ins, _TimedBranch)
+            ins for ins in instructions if isinstance(ins, BranchFproc)
         ]
         assert len(branches) == 2, "expected one BranchFproc per reset round"
 
@@ -540,7 +539,7 @@ class TestQubicCompiler:
         )
 
         branches = [
-            ins.branch for ins in instructions if isinstance(ins, _TimedBranch)
+            ins for ins in instructions if isinstance(ins, BranchFproc)
         ]
         rdlo_pulses = [
             ins
@@ -646,7 +645,12 @@ class TestQubicCompiler:
         )
         qc = _QubicInternalCompiler(circuit, proc_grouping=proc_grouping)
         qc.run_ir_passes(passes)
-        end = max(b.get("end_time", 0) for b in qc.ir_prog.blocks.values())
+        end = max(
+            ins.end_time
+            for block in qc.ir_prog.blocks.values()
+            for ins in block["instructions"]
+            if isinstance(ins, Idle)
+        )
         return nominal, end * compiler.fpga_config.fpga_clk_period, qc.ir_prog
 
     @staticmethod
@@ -664,11 +668,9 @@ class TestQubicCompiler:
     def test_active_reset_schedules_to_nominal_length(
         self, compiler, gates, n_timelines
     ):
-        """distproc re-bases every basic block by its predecessor's end. With
-        absolute timestamps that made actively reset programs grow roughly
-        quadratically with the number of branches; `_rebase_blocks` must make the
-        scheduled length equal the nominal length (plus distproc's 5-clock start
-        offset) regardless of how many timelines share a batch."""
+        """The scheduled length equals the nominal length (plus distproc's
+        5-clock start offset and the 300 clocks it appends) regardless of how many
+        timelines share a batch."""
         db = self._reset_db(gates)
 
         def proto():
@@ -680,7 +682,7 @@ class TestQubicCompiler:
         nominal, scheduled, ir_prog = self._run_distproc_passes(compiler, seq)
 
         clk = compiler.fpga_config.fpga_clk_period
-        assert abs(scheduled - nominal) <= 8 * clk
+        assert abs(scheduled - nominal - 300 * clk) <= 8 * clk
 
         # The first conditional X pulse sits exactly `fproc_delay` after the
         # first measurement: 5 (start) + 1250 (2.5 us readout) + 200 (400 ns).
@@ -695,18 +697,18 @@ class TestQubicCompiler:
     @staticmethod
     def _nominal_pulses(compiler, seq):
         """(dest, start clock, twidth) of every pulse, at the absolute times
-        `construct_circuit` lays out before `_rebase_blocks` runs."""
+        `construct_circuit` lays out before `_to_relative_times` runs."""
         import unittest.mock as mock
 
         def walk(instrs):
             for ins in instrs:
                 if isinstance(ins, Pulse):
                     yield (ins.dest, ins.start_time, ins.twidth)
-                elif isinstance(ins, _TimedBranch):
-                    yield from walk(ins.branch.true)
-                    yield from walk(ins.branch.false)
+                elif isinstance(ins, BranchFproc):
+                    yield from walk(ins.true)
+                    yield from walk(ins.false)
 
-        with mock.patch.object(QubicCompiler, "_rebase_blocks", lambda self, c: c):
+        with mock.patch.object(QubicCompiler, "_to_relative_times", lambda self, c: c):
             circuit, _, _ = compiler.construct_circuit(
                 seq.flatten(), None, [], {}, cw_threshold=None
             )
@@ -802,7 +804,7 @@ class TestQubicCompiler:
         instructions, _ = compiler.compile_timeline(
             tmln, waveform_cache={}, cw_threshold=None
         )
-        (branch,) = [ins.branch for ins in instructions if isinstance(ins, _TimedBranch)]
+        (branch,) = [ins for ins in instructions if isinstance(ins, BranchFproc)]
         assert not any(isinstance(ins, VirtualZ) for ins in branch.true)
         pulses = [ins for ins in branch.true if isinstance(ins, Pulse)]
         assert len(pulses) == 2
@@ -912,13 +914,11 @@ class TestQubicCompiler:
         tmln = Timeline.from_layers(
             [active_reset(db, "Q0", n_resets=1, fproc_delay=100e-9), gates["Q0_RO"]]
         )
-        with pytest.raises(ValueError, match="before its basic block can begin"):
-            compiler.construct_circuit(
-                Sequence([tmln]).flatten(), None, [], {}, cw_threshold=None
-            )
+        with pytest.raises(ValueError, match="too early"):
+            compiler.compile(Sequence([tmln]), cw_threshold=None)
 
-    def test_pulse_overlapping_branch_raises(self, compiler, gates):
-        """distproc cannot schedule a pulse that spans a branch."""
+    def test_pulse_overlapping_branch_on_other_core(self, compiler, gates):
+        """Pulses on other cores are not affected by a branch."""
         db = self._reset_db(gates)
         tmln = Timeline.from_layers(
             [active_reset(db, "Q0", n_resets=1), gates["Q0_RO"]]
@@ -934,10 +934,10 @@ class TestQubicCompiler:
             ),
             1e-6,
         )
-        with pytest.raises(ValueError, match="branch"):
-            compiler.construct_circuit(
-                Sequence([tmln]).flatten(), None, [], {}, cw_threshold=None
-            )
+        seq = Sequence([tmln])
+        nominal = self._nominal_pulses(compiler, seq)
+        _, _, ir_prog = self._run_distproc_passes(compiler, seq)
+        assert self._scheduled_pulses(ir_prog) == nominal
 
     def test_compile(self, compiler, gates):
         pi = Timeline()

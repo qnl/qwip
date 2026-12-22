@@ -2,6 +2,7 @@ from qwip.sequencer import (
     CosineRampWaveform,
     CWWaveform,
     ModulatedWaveform,
+    RepeatOperation,
     SquareWaveform,
     Timeline,
     VirtualZWaveform,
@@ -71,6 +72,13 @@ t1_tmln = Timeline.from_layers([Q0_X90, "time", Q0_RO])
 
 t1_tmln.add(Q0_flux, Q0_X90.width)
 # --8<-- [end:add-waveform]
+
+# --8<-- [start:repeat]
+echo = Timeline.from_layers(["delay", Q0_X90, Q0_X90, "delay"])
+echo_tmln = Timeline.from_layers(
+    [Q0_X90, RepeatOperation(body=echo, n="n_echoes"), Q0_X90, Q0_RO]
+)
+# --8<-- [end:repeat]
 
 # --8<-- [start:timeline-properties]
 print(t1_tmln.locations)

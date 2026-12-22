@@ -22,8 +22,10 @@ try:
         DeclareFreq,
         Idle,
         Pulse,
+        Repeat,
         VirtualZ,
     )
+    from distproc.ir.program_times import START_NCLKS
     from qubic.rpc_client import CircuitRunnerClient
     from qubitconfig.qchip import QChip
 except ImportError as e:
@@ -50,6 +52,7 @@ from qwip.sequencer.waveform import (
     Marker,
     ModulatedWaveform,
     Operation,
+    RepeatOperation,
     ResetOperation,
     VirtualZWaveform,
     Waveform,
@@ -60,9 +63,11 @@ if TYPE_CHECKING:
 
 
 def _sort_virtual_z(loc_op: tuple[float, Operation]) -> tuple[float, int]:
-    """Sort key function so that VirtualZWaveforms come first."""
+    """Sort key function so that VirtualZWaveforms come first and repeats last."""
     loc, op = loc_op
-    return (loc, int(not isinstance(op, VirtualZWaveform)))
+    if isinstance(op, VirtualZWaveform):
+        return (loc, 0)
+    return (loc, 2 if isinstance(op, RepeatOperation) else 1)
 
 
 def get_compiler_passes(
@@ -169,35 +174,6 @@ def _get_memory_name(channel: ChannelInfo) -> dict[str, str]:
         memory["acc_mem_name"] = f"{core}_accbuf{channel.index}"
 
     return memory
-
-
-# distproc's Schedule pass starts the first basic block at this clock.
-_DISTPROC_START_NCLKS = 5
-
-
-class _TimedBranch:
-    """A `BranchFproc` tagged with the nominal start of its arms.
-
-    `compile_timeline` orders instructions by ``start_time``, and
-    `QubicCompiler._rebase_blocks` needs the branch's nominal start and the
-    readout channel whose FPROC result it reads. The wrapper is removed (and the
-    bare `BranchFproc` emitted) by `_rebase_blocks`.
-    """
-
-    __slots__ = ("branch", "start_time", "twidth", "channel", "name")
-
-    def __init__(self, branch, start_time: int, twidth: float, channel: str, name):
-        self.branch = branch
-        self.start_time = start_time
-        self.twidth = twidth
-        self.channel = channel
-        self.name = name
-
-    def __repr__(self):
-        return (
-            f"_TimedBranch(name={self.name!r}, start_time={self.start_time}, "
-            f"channel={self.channel!r}, branch={self.branch!r})"
-        )
 
 
 @register_compiler
@@ -373,6 +349,7 @@ class QubicCompiler(QWiPCompiler):
         t0: int = 0,
         _in_reset: bool = False,
         fold_phases: dict | None = None,
+        unroll: bool = False,
         **kwargs,
     ) -> list:
         """Compiles a single waveform into a list of qubic instructions
@@ -391,9 +368,24 @@ class QubicCompiler(QWiPCompiler):
                 mapping (frame -> radians) and added to the phase of later
                 hardware-modulated pulses on the same frame. Used inside the
                 arms of a reset, see `compile_timeline`.
+            unroll: Whether to compile a `RepeatOperation` to copies of its body
+                instead of a loop.
             **kwargs: Additional keyword arguments are passed to the `envelope_to_pulse`
                 method.
         """
+
+        if isinstance(wave, RepeatOperation):
+            return self._compile_repeat(
+                loc,
+                wave,
+                waveform_cache=waveform_cache,
+                reads=reads,
+                t0=t0,
+                unroll=unroll,
+                _in_reset=_in_reset,
+                fold_phases=fold_phases,
+                **kwargs,
+            )
 
         instructions = []
 
@@ -542,17 +534,11 @@ class QubicCompiler(QWiPCompiler):
                 left = wave.left or Timeline(width=0)
                 right = wave.right or Timeline(width=0)
 
-                # The arms are laid out at absolute times like everything else;
-                # `_rebase_blocks` converts them to block-relative times later.
-                #
                 # Inside a reset the arm's virtual-Z markers are folded into its
                 # pulse phases here instead of being emitted for distproc. The
-                # arm must leave every frame's phase unchanged (the qubit is
+                # arm must leave every frame's phase unchanged: the qubit is
                 # being returned to |0>, so the frame phase carries no
-                # information), and distproc checks that the two arms end at
-                # exactly equal accumulated phases: adding and then subtracting
-                # the markers on top of a nonzero incoming phase can differ by
-                # one floating-point ulp and fail that check.
+                # information.
                 arm_kwargs = dict(
                     waveform_cache=waveform_cache,
                     t0=start_cycle,
@@ -587,24 +573,16 @@ class QubicCompiler(QWiPCompiler):
                     )
                 func_id = func_ids[0]
 
-                # The scope is widened to every channel in the circuit by
-                # `_rebase_blocks`, which also converts the absolute timestamps
-                # in the arms to the block-relative form distproc expects.
-                branch = BranchFproc(
-                    cond_lhs=1,  # left half plane
-                    alu_cond="eq",
-                    func_id=func_id,
-                    scope=list(left.channels | right.channels),
-                    true=left_ins,
-                    false=right_ins,
-                )
                 instructions.append(
-                    _TimedBranch(
-                        branch,
+                    BranchFproc(
+                        cond_lhs=1,  # left half plane
+                        alu_cond="eq",
+                        func_id=func_id,
+                        # By default, all cores used by the arms are in scope.
+                        scope=None if left_ins or right_ins else [wave.channel],
+                        true=left_ins,
+                        false=right_ins,
                         start_time=start_cycle,
-                        twidth=width,
-                        channel=wave.channel,
-                        name=wave.name,
                     )
                 )
 
@@ -616,8 +594,8 @@ class QubicCompiler(QWiPCompiler):
                 reads[wave.channel] -= 1
 
                 # Each branch needs `fproc_delay` of room after the measurement:
-                # `_rebase_blocks` holds every core until `fproc_meas_clks` after
-                # the demod window ends, and the jump itself takes
+                # distproc holds its cores until `fproc_meas_clks` after the
+                # demod window ends, and the jump itself takes
                 # `pulse_load_clks + jump_fproc_clks` before the pi pulse can start.
                 layers = []
                 for n in range(wave.n_resets):
@@ -645,6 +623,126 @@ class QubicCompiler(QWiPCompiler):
                 instructions.extend(sub_ins)
 
         return instructions
+
+    def _compile_repeat(
+        self,
+        loc: float,
+        op: RepeatOperation,
+        *,
+        reads: Counter[str],
+        t0: int,
+        unroll: bool,
+        fold_phases: dict | None,
+        **kwargs,
+    ) -> list:
+        """Compiles a `RepeatOperation` to a loop or to copies of its body.
+
+        A loop requires that rounding the repetition period to whole clock cycles
+        shifts no repetition by more than half a clock cycle. The body is unrolled
+        otherwise.
+
+        Args:
+            loc: The location of the operation.
+            op: The operation to compile.
+            reads: The counter of the parent timeline. It is incremented by the
+                reads of all repetitions.
+            t0: See `compile_instruction`.
+            unroll: Whether to unroll the body even if a loop is possible.
+            fold_phases: See `compile_instruction`. If given, the body is unrolled.
+            **kwargs: Additional keyword arguments are passed to
+                `compile_timeline`.
+
+        Returns:
+            The instructions, with the times in the body of a `Repeat` at those of
+            the first repetition.
+        """
+        n = int(op.n)
+        clk = self.fpga_config.fpga_clk_period
+        start = _to_python_number(loc) / clk
+        period = _to_python_number(op.body.width) / clk
+        period_cycles = int(np.round(period))
+
+        def compile_body(start_cycle: int) -> list:
+            instructions, body_reads = self.compile_timeline(
+                op.body.copy(),
+                t0=start_cycle,
+                reset_delay=np.inf,
+                zero_dc=False,
+                fold_phases=fold_phases,
+                **kwargs,
+            )
+            reads.update(body_reads)
+            return instructions
+
+        if not unroll and n > 1 and n * abs(period - period_cycles) > 0.5 + 1e-6:
+            logger.warning(
+                f"{op.name}: the repetition period {period * clk:g} s is not a "
+                f"whole number of {clk:g} s clock cycles, so its {n} repetitions "
+                f"are unrolled. Round the period to use a loop."
+            )
+            unroll = True
+
+        if unroll or fold_phases is not None:
+            return [
+                ins
+                for k in range(n)
+                for ins in compile_body(t0 + int(np.round(start + k * period)))
+            ]
+
+        if n == 0:
+            return []
+
+        start_cycle = t0 + int(np.round(start))
+        previous_reads = Counter(reads)
+        body = compile_body(start_cycle)
+        for channel, count in (reads - previous_reads).items():
+            reads[channel] += (n - 1) * count
+
+        if not body:
+            return []
+        return [Repeat(n=n, body=body, start_time=start_cycle, width=period_cycles)]
+
+    def _get_overlapping_repeats(self, tmln: Timeline) -> set[int]:
+        """Finds repeats that cannot be loops because of other operations.
+
+        A processor core executes a loop without interruption, so nothing else can
+        be played on the same core during the loop.
+
+        Args:
+            tmln: A resolved timeline.
+
+        Returns:
+            The indices of these operations in the timeline.
+        """
+        if not any(isinstance(op, RepeatOperation) for op in tmln.operations):
+            return set()
+
+        cores = {ch: core for core in self.get_proc_grouping() for ch in core}
+        slack = self.fpga_config.fpga_clk_period / 4
+
+        intervals = []
+        for loc, op in tmln:
+            start, width = _to_python_number(loc), _to_python_number(op.width)
+            if not np.isfinite(float(width)):
+                width = 0  # DC levels are set by a single instruction
+            op_cores = {cores.get(ch, ch) for ch in op.channels}
+            intervals.append((start, start + width, op_cores))
+
+        overlapping = set()
+        for i, op in enumerate(tmln.operations):
+            if not isinstance(op, RepeatOperation):
+                continue
+            start, end, op_cores = intervals[i]
+            if any(
+                j != i
+                and other_start < end - slack
+                and other_end > start + slack
+                and op_cores & other_cores
+                for j, (other_start, other_end, other_cores) in enumerate(intervals)
+            ):
+                overlapping.add(i)
+
+        return overlapping
 
     def compile_timeline(
         self,
@@ -680,8 +778,9 @@ class QubicCompiler(QWiPCompiler):
         instructions = []
         start_times = []
         reads = Counter()
+        overlapping_repeats = self._get_overlapping_repeats(tmln)
 
-        for loc, w in tmln:
+        for op_idx, (loc, w) in enumerate(tmln):
             new_instructions = self.compile_instruction(
                 loc=loc,
                 wave=w,
@@ -689,6 +788,7 @@ class QubicCompiler(QWiPCompiler):
                 reads=reads,
                 t0=t0,
                 _in_reset=_in_reset,
+                unroll=op_idx in overlapping_repeats,
                 **kwargs,
             )
 
@@ -782,7 +882,10 @@ class QubicCompiler(QWiPCompiler):
         reads_per_timeline = []
         circuit = preamble.copy() or []
         clk = self.fpga_config.fpga_clk_period
-        t0_cycles = self.start_offset
+        start_cycles = self.start_offset
+        if seq.flat:
+            start_cycles += self._get_loop_setup_cycles(seq.flat[0])
+        t0_cycles = start_cycles
         for tmln in seq.flat:
             instructions, reads = self.compile_timeline(
                 tmln,
@@ -807,10 +910,30 @@ class QubicCompiler(QWiPCompiler):
             reads_per_timeline.append(max(reads_per_channel | {0}))
 
         circuit.extend(self._end_of_batch_hold(circuit, t0_cycles))
-        circuit = self._rebase_blocks(circuit)
+        circuit = self._to_relative_times(circuit)
 
-        total_duration = (t0_cycles - self.start_offset) * clk
+        total_duration = (t0_cycles - start_cycles) * clk
         return circuit, reads_per_timeline, total_duration
+
+    def _get_loop_setup_cycles(self, tmln: Timeline) -> int:
+        """Returns an upper bound for the time needed to set up the loops in a timeline.
+
+        Each loop initializes a counter and each frame a phase register. A loop at
+        the start of a program needs this time before its first pulse.
+        """
+        n_repeats, frames = 0, set()
+        tmlns = [tmln]
+        while tmlns:
+            for op in tmlns.pop().operations:
+                if isinstance(op, RepeatOperation):
+                    n_repeats += 1
+                    tmlns.append(op.body)
+                elif isinstance(op, VirtualZWaveform):
+                    frames.add(op.frame.offset)
+
+        if n_repeats == 0:
+            return 0
+        return (n_repeats + len(frames)) * self.fpga_config.alu_instr_clks
 
     def _end_of_batch_hold(self, circuit: list, end_cycles: int) -> list:
         """An `Idle` that keeps the program running until `end_cycles`.
@@ -820,8 +943,7 @@ class QubicCompiler(QWiPCompiler):
         the program ends when its last pulse does and the next shot starts at
         once. The idle is applied to a single core. That is enough, because
         distproc makes every core wait for the latest instruction in the
-        program, and it avoids a distproc bug that schedules an idle applied
-        to several cores at the wrong time. Returns an empty list if the last
+        program. Returns an empty list if the last
         instruction already reaches `end_cycles`.
         """
         clk = self.fpga_config.fpga_clk_period
@@ -836,299 +958,57 @@ class QubicCompiler(QWiPCompiler):
                     end = ins.start_time + width + load
                     if end >= last:
                         last, last_dest = end, ins.dest
-                elif isinstance(ins, _TimedBranch):
-                    visit(ins.branch.true)
-                    visit(ins.branch.false)
+                elif isinstance(ins, BranchFproc):
+                    visit(ins.true)
+                    visit(ins.false)
+                elif isinstance(ins, Repeat):
+                    visit(ins.body)
+                    if (end := ins.start_time + ins.n * ins.width) >= last:
+                        last = end
 
         visit(circuit)
         if last_dest is None or end_cycles <= last:
             return []
         return [Idle(end_time=end_cycles, scope=[last_dest])]
 
-    def _rebase_blocks(self, circuit: list) -> list:
-        """Converts absolute timestamps to the block-relative ones distproc expects.
+    @staticmethod
+    def _to_relative_times(circuit: list) -> list:
+        """Converts times to those expected by distproc.
 
-        distproc's ``Schedule`` pass, as configured by `compile` (local scheduling
-        off), treats every timestamp as relative to the start of the basic block
-        it is in and starts each block where its predecessors in the control-flow
-        graph ended. A straight-line program is a single block starting at clock
-        ``_DISTPROC_START_NCLKS``, so absolute times pass through unchanged. Each
-        `BranchFproc` opens new blocks (the jump, the two arms, and the merge),
-        and absolute times inside them would be shifted by the accumulated end
-        time of everything before, so the program length grew roughly
-        quadratically with the number of branches.
-
-        This pass replays distproc's block splitting, scoping, control-flow graph
-        and schedule bookkeeping on the absolute-time ``circuit`` and subtracts
-        each block's start from the timestamps in it, so distproc's re-basing
-        puts every pulse back at its nominal time. Before each branch it inserts
-        an `Idle`, scoped to the branch's cores, that holds them until just
-        before the branch's nominal start (and at least ``fproc_meas_clks``
-        after the demod window ends), so the jump reads the state bit as late
-        as the layout allows and the hardware actually waits for the result,
-        which distproc's own Hold does not guarantee when it decides the hold
-        is already satisfied. Branches are scoped to the processor cores their
-        arms use, so branches on different cores that follow each other
-        directly (two qubits reset at once) are scheduled side by side.
-
-        distproc does not let basic blocks overlap in time, so no pulse may span
-        a branch, and nothing may be scheduled between a branch's hold and the
-        end of its longer arm. Violations raise `ValueError` with the timing
-        that would be needed.
+        distproc takes times relative to the start of the program, of the loop
+        iteration, or of the branch that contains an instruction. After a loop,
+        times are relative to its end.
 
         Args:
-            circuit: The instruction list built by `construct_circuit`, with
-                `_TimedBranch` wrappers where `compile_instruction` lowered a
-                `BranchOperation`.
+            circuit: A list of instructions ordered by time. All times are clock
+                values, and those in the body of a `Repeat` are the ones of the
+                first iteration. The instructions are modified in place.
 
         Returns:
-            The instruction list with bare `BranchFproc` instructions, `Idle`
-            holds before each branch, and block-relative timestamps.
+            The circuit.
         """
-        fc = self.fpga_config
-        clk = fc.fpga_clk_period
-        load = fc.pulse_load_clks
-        start_nclks = _DISTPROC_START_NCLKS
 
-        group_of: dict[str, tuple] = {}
-        for grp in self.get_proc_grouping():
-            for ch in grp:
-                group_of[ch] = grp
+        def convert(instructions: list, origin: int) -> int:
+            """Returns the clock value that times after `instructions` refer to."""
+            for ins in instructions:
+                match ins:
+                    case Pulse():
+                        ins.start_time -= origin
+                    case Idle():
+                        ins.end_time -= origin
+                    case BranchFproc():
+                        convert(ins.true, ins.start_time)
+                        convert(ins.false, ins.start_time)
+                        ins.start_time -= origin
+                    case Repeat():
+                        start = ins.start_time
+                        ins.start_time -= origin
+                        body_origin = convert(ins.body, start)
+                        ins.width -= body_origin - start
+                        origin = start + ins.n * (body_origin - start + ins.width)
+            return origin
 
-        def ns(t):
-            return f"{t * clk * 1e9:.0f} ns"
-
-        def nclks(twidth):
-            return int(np.ceil(twidth / clk))
-
-        def instr_scope(ins) -> set:
-            scope = getattr(ins, "scope", None)
-            return set(scope) if scope else set()
-
-        def arm_dests(instrs):
-            for ins in instrs:
-                if isinstance(ins, Pulse):
-                    yield ins.dest
-                elif isinstance(ins, _TimedBranch):
-                    yield from arm_dests(ins.branch.true)
-                    yield from arm_dests(ins.branch.false)
-                else:
-                    yield from instr_scope(ins)
-
-        if not any(isinstance(ins, _TimedBranch) for ins in circuit):
-            # A single basic block: distproc adds `start_nclks` to every time.
-            for ins in circuit:
-                if isinstance(ins, Pulse):
-                    ins.start_time -= start_nclks
-                elif isinstance(ins, Idle):
-                    ins.end_time -= start_nclks
-            return circuit
-
-        def branch_scope(tb: _TimedBranch) -> set:
-            dests = set(arm_dests(tb.branch.true)) | set(arm_dests(tb.branch.false))
-            scope = set()
-            for d in dests:
-                scope |= set(group_of[d])
-            return scope or set(group_of[tb.channel])
-
-        class Block:
-            __slots__ = (
-                "ops", "scope", "preds", "jump_to", "timed", "context",
-                "start", "end", "pulse_end",
-            )
-
-            def __init__(self, context, scope=()):
-                self.ops = []  # distproc-level operations that affect timing
-                self.scope = set(scope)
-                self.preds = set()
-                self.jump_to = None
-                self.timed = []  # Pulse/Idle objects to shift by the block start
-                self.context = context
-
-        blocks: list[Block] = []
-
-        def new_block(context, scope=()):
-            block = Block(context, scope)
-            blocks.append(block)
-            return block
-
-        def emit(instrs, cur: Block):
-            """Lays ``instrs`` out into basic blocks the way distproc's
-            FlattenProgram and MakeBasicBlocks passes would, starting in ``cur``.
-            Returns the rebuilt instruction list and the block the list ends in."""
-            out = []
-            i = 0
-            while i < len(instrs):
-                ins = instrs[i]
-                if not isinstance(ins, _TimedBranch):
-                    if isinstance(ins, Pulse):
-                        cur.ops.append(("pulse", ins))
-                        cur.scope.add(ins.dest)
-                        cur.timed.append(ins)
-                    else:
-                        cur.scope |= instr_scope(ins)
-                        if isinstance(ins, Idle):
-                            cur.ops.append(("idle", ins))
-                            cur.timed.append(ins)
-                    out.append(ins)
-                    i += 1
-                    continue
-
-                # Branches that directly follow each other (e.g. several qubits
-                # reset at once) get their holds up front, in the same block, so
-                # that each branch's control block hangs off that block rather
-                # than off the previous branch's arms.
-                run = [ins]
-                while i + len(run) < len(instrs) and isinstance(
-                    instrs[i + len(run)], _TimedBranch
-                ):
-                    run.append(instrs[i + len(run)])
-                for tb in run:
-                    scope = branch_scope(tb)
-                    idle = Idle(end_time=0, scope=sorted(scope))
-                    cur.ops.append(("hold_idle", idle, tb.channel, tb.start_time))
-                    cur.scope |= scope
-                    cur.timed.append(idle)
-                    out.append(idle)
-                for tb in run:
-                    cur = emit_branch(tb, cur, out)
-                i += len(run)
-            return out, cur
-
-        def emit_branch(tb: _TimedBranch, cur: Block, out: list) -> Block:
-            br = tb.branch
-            scope = branch_scope(tb)
-            br.scope = sorted(scope)
-            label = f"branch {tb.name!r} at {ns(tb.start_time)}"
-
-            ctrl = new_block(f"jump of {label}", scope)
-            ctrl.ops = [("hold", tb.channel, scope), ("jump_fproc", scope)]
-
-            false_block = new_block(f"false arm of {label}", scope)
-            br.false, false_end = emit(br.false, false_block)
-            false_end.ops.append(("jump_i", scope))
-            false_end.scope |= scope
-
-            if br.true:
-                true_block = new_block(f"true arm of {label}", scope)
-                br.true, _ = emit(br.true, true_block)
-                ctrl.jump_to = true_block
-
-            merge = new_block(f"after {label}", scope)
-            false_end.jump_to = merge
-            if ctrl.jump_to is None:
-                ctrl.jump_to = merge
-            out.append(br)
-            return merge
-
-        first = new_block("start of program")
-        circuit, _ = emit(circuit, first)
-        blocks = [b for b in blocks if b.ops or b.scope]
-
-        # GenerateCFG: implicit edges from the last block that touched each
-        # channel, explicit edges from jumps.
-        universe = set().union(*(b.scope for b in blocks))
-        lastblock = {d: None for d in universe}
-        for block in blocks:
-            for d in block.scope:
-                if lastblock[d] is not None:
-                    block.preds.add(lastblock[d])
-            last = block.ops[-1][0] if block.ops else None
-            if last == "jump_fproc":
-                block.jump_to.preds.add(block)
-                for d in block.scope:
-                    lastblock[d] = block
-            elif last == "jump_i":
-                block.jump_to.preds.add(block)
-                for d in block.scope:
-                    lastblock[d] = None
-            else:
-                for d in block.scope:
-                    lastblock[d] = block
-
-        # Schedule: blocks are created in program order, which is topological.
-        for block in blocks:
-            pulse_cur = {d: start_nclks for d in universe}
-            for pred in block.preds:
-                for d in pred.scope:
-                    pulse_cur[d] = max(pulse_cur[d], pred.pulse_end[d])
-            S = max((pred.end for pred in block.preds), default=start_nclks)
-            block.start = S
-
-            groups = {group_of[d] for d in block.scope}
-            issue = {g: S for g in groups}
-            busy = set()
-            cur_t = {d: S for d in block.scope}
-
-            def groups_of(scope):
-                return {group_of[d] for d in scope}
-
-            for op in block.ops:
-                match op:
-                    case ("pulse", ins):
-                        g = group_of[ins.dest]
-                        if ins.start_time < issue[g]:
-                            if g in busy:
-                                raise ValueError(
-                                    f"Pulse on {ins.dest} at {ns(ins.start_time)} "
-                                    f"is within {load} clocks of the previous "
-                                    f"instruction on its core, which is busy "
-                                    f"until {ns(issue[g])} ({block.context})."
-                                )
-                            raise ValueError(
-                                f"Pulse on {ins.dest} at {ns(ins.start_time)} "
-                                f"starts before its basic block can begin at "
-                                f"{ns(issue[g])} ({block.context}). Pulses may "
-                                f"not overlap a measurement-conditioned branch, "
-                                f"and a branch's arms cannot start until "
-                                f"fproc_meas_clks + pulse_load_clks + "
-                                f"jump_fproc_clks after its measurement ends."
-                            )
-                        busy.add(g)
-                        issue[g] = ins.start_time + load
-                        end = ins.start_time + nclks(ins.twidth)
-                        cur_t[ins.dest] = end
-                        pulse_cur[ins.dest] = end
-                    case ("hold_idle", idle, channel, branch_start):
-                        # Hold until the arms can start exactly at the branch's
-                        # nominal start: the jump then reads the state bit as
-                        # late as the layout allows, so the gap laid out before
-                        # the branch (`fproc_delay` in a reset) is the time the
-                        # measurement result has to reach the processor.
-                        # `fproc_meas_clks` after the demod window is the floor.
-                        idle_groups = groups_of(idle.scope)
-                        ready = pulse_cur[channel] + fc.fproc_meas_clks - load
-                        latest = branch_start - load - fc.jump_fproc_clks
-                        end = max([ready, latest] + [issue[g] for g in idle_groups])
-                        idle.end_time = end
-                        for g in idle_groups:
-                            busy.add(g)
-                            issue[g] = end + load
-                    case ("idle", ins):
-                        for g in groups_of(ins.scope):
-                            issue[g] = max(issue[g], ins.end_time + load)
-                    case ("hold", channel, scope):
-                        idle_end = max(pulse_cur[channel] + fc.fproc_meas_clks, S)
-                        for g in groups_of(scope):
-                            if issue[g] < idle_end:
-                                issue[g] = idle_end + load
-                    case ("jump_fproc", scope):
-                        for g in groups_of(scope):
-                            issue[g] += fc.jump_fproc_clks
-                    case ("jump_i", scope):
-                        for g in groups_of(scope):
-                            issue[g] += fc.jump_cond_clks
-
-            block.end = max([S] + list(cur_t.values()) + list(issue.values()))
-            block.pulse_end = pulse_cur
-
-        for block in blocks:
-            for ins in block.timed:
-                if isinstance(ins, Pulse):
-                    ins.start_time -= block.start
-                else:
-                    ins.end_time -= block.start
-
+        convert(circuit, START_NCLKS)
         return circuit
 
     def compile(
@@ -1222,7 +1102,7 @@ class QubicCompiler(QWiPCompiler):
 
         Every `ResetOperation` with a `threshold` contributes an entry for its
         readout channel. Timelines flatten when composed, so the resets are
-        top-level operations of each timeline.
+        top-level operations of each timeline or of the body of a repeat.
 
         Raises:
             ValueError: If two resets in the batch ask for different thresholds
@@ -1230,8 +1110,11 @@ class QubicCompiler(QWiPCompiler):
                 timeline, and holds one value for the whole program.
         """
         thresholds: dict[str, int] = {}
-        for tmln in seq.flat:
-            for op in tmln.operations:
+        tmlns = list(seq.flat)
+        while tmlns:
+            for op in tmlns.pop().operations:
+                if isinstance(op, RepeatOperation):
+                    tmlns.append(op.body)
                 if not isinstance(op, ResetOperation) or op.threshold is None:
                     continue
                 value = int(op.threshold)
